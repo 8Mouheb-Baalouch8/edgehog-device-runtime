@@ -34,7 +34,7 @@ use crate::{
         ContainerRequest,
         deployment::{DeploymentCommand, DeploymentUpdate},
     },
-    store::StateStore,
+    store::{StateStore, network_options::NetworkOptionsError},
 };
 
 /// Error returned by the [`ServiceHandle`]
@@ -116,6 +116,26 @@ impl<D> ServiceHandle<D> {
                 self.store
                     .create_device_request(create_device_request)
                     .await
+            }
+            ContainerRequest::NetworkOptions(create_network_options) => {
+                match self
+                    .store
+                    .create_network_options(create_network_options)
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        error!(
+                            err = format!("{:#}", err),
+                            "couldn't create the network options"
+                        );
+                        let error = eyre::Report::new(NetworkOptionsError::Error);
+                        DeploymentEvent::with_error(EventStatus::Error, error.as_ref())
+                            .send(&deployment_id, &mut self.device)
+                            .await;
+                        Err(err)
+                    }
+                }
             }
             ContainerRequest::FileBind(create_file_bind) => {
                 self.store.create_file_bind(create_file_bind).await
@@ -214,6 +234,14 @@ impl From<&ContainerRequest> for ContainerEvent {
                     deployment: create_device_request.deployment_id.0,
                 }
             }
+            ContainerRequest::NetworkOptions(create_network_options) => {
+                let resource = Id::new(ResourceType::NetworkOptions, create_network_options.id.0);
+
+                ContainerEvent::Resource {
+                    resource,
+                    deployment: create_network_options.deployment_id.0,
+                }
+            }
             ContainerRequest::FileBind(create_file_bind) => {
                 let resource = Id::new(ResourceType::FileBind, create_file_bind.id.0);
 
@@ -273,6 +301,7 @@ mod tests {
     use crate::requests::file_bind::tests::create_file_bind_req;
     use crate::requests::image::tests::create_image_req;
     use crate::requests::network::tests::create_network_req;
+    use crate::requests::network_options::tests::create_network_options_req;
     use crate::requests::volume::tests::create_volume_req;
 
     use super::*;
@@ -295,10 +324,15 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //  &network_options,
             &file_bind,
             &env_file,
         );
-
+        let network_options = create_network_options_req(
+            DEPLOYMENT_ID,
+            Uuid::from(container.id),
+            Uuid::from(network.id),
+        );
         let cases = [
             (
                 ContainerRequest::Image(image.clone()),
@@ -332,6 +366,13 @@ mod tests {
                 ContainerRequest::DeviceRequest(device_request.clone()),
                 ContainerEvent::Resource {
                     resource: Id::new(ResourceType::DeviceRequest, device_request.id.0),
+                    deployment: DEPLOYMENT_ID,
+                },
+            ),
+            (
+                ContainerRequest::NetworkOptions(network_options.clone()),
+                ContainerEvent::Resource {
+                    resource: Id::new(ResourceType::NetworkOptions, network_options.id.0),
                     deployment: DEPLOYMENT_ID,
                 },
             ),

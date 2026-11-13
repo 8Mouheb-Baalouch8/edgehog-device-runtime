@@ -32,6 +32,7 @@ pub(crate) mod env_file;
 pub(crate) mod file_bind;
 pub(crate) mod image;
 pub(crate) mod network;
+pub(crate) mod network_options;
 pub(crate) mod volume;
 
 /// Error returned when failing to publish a property
@@ -62,15 +63,32 @@ pub(crate) trait AvailableProp {
 
     fn id(&self) -> &Uuid;
 
+    /// Send all the fields of the property.
     async fn send<D>(&self, device: &mut D, data: Self::Data) -> Result<(), PropertyError>
     where
         D: Client + Send + Sync + 'static,
     {
-        self.send_field(device, Self::field(), data).await
+        Self::send_field(self.id(), device, Self::field(), data).await
+    }
+
+    async fn send_opt_field<D, T>(
+        id: &Uuid,
+        device: &mut D,
+        field: &str,
+        data: Option<T>,
+    ) -> Result<(), PropertyError>
+    where
+        D: Client + Send + Sync + 'static,
+        T: Into<AstarteData> + Send + 'static,
+    {
+        match data {
+            Some(data) => Self::send_field(id, device, field, data).await,
+            None => Self::unset_field(id, device, field).await,
+        }
     }
 
     async fn send_field<D, T>(
-        &self,
+        id: &Uuid,
         device: &mut D,
         field: &str,
         data: T,
@@ -80,8 +98,7 @@ pub(crate) trait AvailableProp {
         T: Into<AstarteData> + Send + 'static,
     {
         let interface = Self::interface();
-        let endpoint = format!("/{}/{}", self.id(), field);
-
+        let endpoint = format!("/{}/{}", id, field);
         device
             .set_property(interface, &endpoint, data.into())
             .await
@@ -92,6 +109,29 @@ pub(crate) trait AvailableProp {
                 );
 
                 PropertyError::Send {
+                    interface: interface.to_string(),
+                    endpoint,
+                }
+            })
+    }
+
+    async fn unset_field<D>(id: &Uuid, device: &mut D, field: &str) -> Result<(), PropertyError>
+    where
+        D: Client + Send + Sync + 'static,
+    {
+        let interface = Self::interface();
+        let endpoint = format!("/{}/{}", id, field);
+
+        device
+            .unset_property(interface, &endpoint)
+            .await
+            .map_err(|err| {
+                error!(
+                    error = format!("{:#}", eyre::Report::new(err)),
+                    "couldn't unset data for {interface}{endpoint}"
+                );
+
+                PropertyError::Unset {
                     interface: interface.to_string(),
                     endpoint,
                 }

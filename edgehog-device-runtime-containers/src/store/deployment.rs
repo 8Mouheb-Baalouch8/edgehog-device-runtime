@@ -36,7 +36,7 @@ use edgehog_store::schema::containers::{
     container_file_binds, container_missing_device_mappings, container_missing_device_requests,
     container_missing_env_files, container_missing_file_binds, container_missing_images,
     container_missing_networks, container_missing_volumes, container_networks, container_volumes,
-    containers, deployment_containers, deployment_missing_containers, deployments,
+    containers, deployment_containers, deployment_missing_containers, deployments, network_options,
 };
 use itertools::Itertools;
 use tracing::{debug, instrument};
@@ -249,6 +249,7 @@ impl StateStore {
                         Option::<ContainerDeviceRequest>::as_select(),
                         Option::<ContainerFileBind>::as_select(),
                         Option::<ContainerEnvFile>::as_select(),
+                        network_options::network_id.nullable(),
                     ))
                     .load::<DeploymentRow>(reader)?;
 
@@ -494,7 +495,9 @@ mod tests {
     use crate::requests::file_bind::tests::create_file_bind_req;
     use crate::requests::image::tests::create_image_req;
     use crate::requests::network::tests::create_network_req;
+    use crate::requests::network_options::tests::create_network_options_req;
     use crate::requests::volume::tests::create_volume_req;
+
     use crate::requests::{ReqUuid, VecReqUuid};
 
     use super::*;
@@ -527,6 +530,7 @@ mod tests {
         let network = create_network_req(deployment_id);
         let device_mapping = create_device_mapping_req(deployment_id);
         let device_request = create_device_request(deployment_id);
+
         let file_bind = create_file_bind_req(deployment_id);
         let env_file = create_env_file_req(deployment_id);
         let container = create_container_req(
@@ -536,10 +540,15 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //&network_options,
             &file_bind,
             &env_file,
         );
-
+        let network_options = create_network_options_req(
+            deployment_id,
+            Uuid::from(container.id),
+            Uuid::from(network.id),
+        );
         store.create_image(image).await.unwrap();
         store.create_volume(volume).await.unwrap();
         store.create_network(network).await.unwrap();
@@ -619,6 +628,7 @@ mod tests {
         let network = create_network_req(deployment_id);
         let device_mapping = create_device_mapping_req(deployment_id);
         let device_request = create_device_request(deployment_id);
+
         let file_bind = create_file_bind_req(deployment_id);
         let env_file = create_env_file_req(deployment_id);
         let container = create_container_req(
@@ -628,10 +638,15 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            // &network_options,
             &file_bind,
             &env_file,
         );
-
+        let network_options = create_network_options_req(
+            deployment_id,
+            Uuid::from(container.id),
+            Uuid::from(network.id),
+        );
         store.create_image(image.clone()).await.unwrap();
         store.create_volume(volume.clone()).await.unwrap();
         store.create_network(network.clone()).await.unwrap();
@@ -692,6 +707,7 @@ mod tests {
         let network = create_network_req(deployment_id_1);
         let device_mapping = create_device_mapping_req(deployment_id_1);
         let device_request = create_device_request(deployment_id_1);
+
         let file_bind = create_file_bind_req(deployment_id_1);
         let env_file = create_env_file_req(deployment_id_1);
         let container_1 = create_container_req(
@@ -701,10 +717,15 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //&network_options,
             &file_bind,
             &env_file,
         );
-
+        let network_options = create_network_options_req(
+            deployment_id_1,
+            Uuid::from(container_1.id),
+            Uuid::from(network.id),
+        );
         store.create_image(image.clone()).await.unwrap();
         store.create_volume(volume.clone()).await.unwrap();
         store.create_network(network.clone()).await.unwrap();
@@ -735,9 +756,11 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //&network_options,
             &file_bind,
             &env_file,
         );
+
         store
             .create_container(Box::new(container_2.clone()))
             .await
@@ -794,8 +817,15 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //&network_options,
             &file_bind,
             &env_file,
+        );
+
+        let network_options = create_network_options_req(
+            deployment_id,
+            Uuid::from(container_1.id),
+            Uuid::from(network.id),
         );
         let container_2 = create_container_req(
             deployment_id,
@@ -804,6 +834,7 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //&network_options,
             &file_bind,
             &env_file,
         );

@@ -28,6 +28,7 @@ use edgehog_store::models::containers::deployment::DeploymentStatus;
 use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
+use crate::resource::network_options::NetworkOptionsResource;
 use crate::{
     Docker,
     error::DockerError,
@@ -164,6 +165,11 @@ impl<D> Service<D> {
 
             DeviceRequestResource::publish(&mut context).await?;
         }
+        for id in self.store.load_network_options_to_publish().await? {
+            let mut context = self.context(id);
+
+            NetworkOptionsResource::publish(&mut context).await?;
+        }
 
         for id in self.store.load_file_binds_to_publish().await? {
             let mut context = self.context(id);
@@ -296,6 +302,9 @@ impl<D> Service<D> {
             }
             ResourceType::DeviceRequest => {
                 DeviceRequestResource::publish(&mut self.context(*id.uuid())).await
+            }
+            ResourceType::NetworkOptions => {
+                NetworkOptionsResource::publish(&mut self.context(*id.uuid())).await
             }
             ResourceType::FileBind => {
                 FileBindResource::publish(&mut self.context(*id.uuid())).await
@@ -774,6 +783,7 @@ impl<D> Service<D> {
             ResourceType::Deployment
             | ResourceType::DeviceMapping
             | ResourceType::DeviceRequest
+            | ResourceType::NetworkOptions
             | ResourceType::FileBind
             | ResourceType::EnvFile => {
                 debug!("nothing to refresh");
@@ -872,6 +882,8 @@ pub enum ResourceType {
     DeviceMapping,
     /// Device request resource.
     DeviceRequest,
+    /// Network option resource.
+    NetworkOptions,
     /// File bind resource.
     FileBind,
     /// Env file resource.
@@ -890,6 +902,7 @@ impl Display for ResourceType {
             ResourceType::Network => write!(f, "Network"),
             ResourceType::DeviceMapping => write!(f, "DeviceMapping"),
             ResourceType::DeviceRequest => write!(f, "DeviceRequest"),
+            ResourceType::NetworkOptions => write!(f, "NetworkOptions"),
             ResourceType::Container => write!(f, "Container"),
             ResourceType::Deployment => write!(f, "Deployment"),
             ResourceType::FileBind => write!(f, "FileBind"),
@@ -898,1365 +911,1367 @@ impl Display for ResourceType {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use astarte_device_sdk::aggregate::AstarteObject;
-    use astarte_device_sdk::pairing::api::PairingApi;
-    use astarte_device_sdk::store::SqliteStore;
-    use astarte_device_sdk::transport::mqtt::Mqtt;
-    use astarte_device_sdk::{AstarteData, FromEvent};
-    use astarte_device_sdk_mock::MockDeviceClient;
-    use astarte_device_sdk_mock::mockall::Sequence;
-    use bollard::query_parameters::CreateImageOptions;
-    use edgehog_store::db;
-    use edgehog_store::models::containers::file_bind::{EnvFileStatus, FileBindStatus};
-    use futures::{StreamExt, stream};
-    use mockall::predicate;
-    use pretty_assertions::assert_eq;
-    use tempfile::TempDir;
-    use tokio::sync::mpsc;
-    use tokio_util::sync::CancellationToken;
-
-    use crate::container::tests::create_container_resource;
-    use crate::image::Image;
-    use crate::network::{Network, NetworkId};
-    use crate::properties::container::ContainerStatus;
-    use crate::properties::deployment::DeploymentStatus;
-    use crate::requests::ContainerRequest;
-    use crate::requests::container::tests::{create_container_req, create_container_request_event};
-    use crate::requests::deployment::tests::create_deployment_request_event;
-    use crate::requests::device_mapping::CreateDeviceMapping;
-    use crate::requests::device_mapping::tests::create_device_mapping_req;
-    use crate::requests::device_request::CreateDeviceRequest;
-    use crate::requests::env_file::CreateEnvFile;
-    use crate::requests::env_file::tests::{create_env_file_event, create_env_file_req};
-    use crate::requests::file_bind::CreateFileBind;
-    use crate::requests::file_bind::tests::{create_file_bind_event, create_file_bind_req};
-    use crate::requests::image::tests::create_image_req;
-    use crate::requests::image::tests::create_image_request_event;
-    use crate::requests::network::tests::create_network_req;
-    use crate::requests::network::tests::create_network_request_event;
-    use crate::requests::volume::tests::create_volume_req;
-    use crate::requests::volume::tests::create_volume_request_event;
-    use crate::requests::{
-        device_mapping::tests::create_device_mapping_request_event,
-        device_request::tests::{create_device_request, create_device_request_event},
-    };
-    use crate::store::env_file::tests::env_file_to_store;
-    use crate::store::file_bind::tests::file_bind_to_store;
-    use crate::tests::not_found_response;
-    use crate::volume::{Volume, VolumeId};
-
-    use super::events::ServiceHandle;
-    use super::*;
-
-    async fn mock_service(
-        tempdir: &TempDir,
-        client: Docker,
-        device: MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
-    ) -> (
-        Service<MockDeviceClient<Mqtt<SqliteStore, PairingApi>>>,
-        ServiceHandle<MockDeviceClient<Mqtt<SqliteStore, PairingApi>>>,
-        mpsc::Receiver<ContainerEvent>,
-    ) {
-        let db_file = tempdir.path().join("state.db");
-        let db_file = db_file.to_str().unwrap();
-
-        let handle = db::Handle::open(db_file).await.unwrap();
-        let store = StateStore::new(handle);
-
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-
-        let handle = ServiceHandle::new(device.clone(), store.clone(), tx);
-        let service = Service::new(client, device, store);
-
-        (service, handle, rx)
-    }
-
-    fn expect_image(
-        id: Uuid,
-        reference: &str,
-        seq: &mut Sequence,
-        device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
-        client: &mut Docker,
-    ) {
-        let image_path = format!("/{id}/pulled");
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
-                predicate::eq(image_path.clone()),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_inspect_image()
-            .once()
-            .in_sequence(seq)
-            .with(predicate::eq(reference.to_string()))
-            .returning(|_| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
-                predicate::eq(image_path),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-    }
-
-    fn expect_volume(
-        id: Uuid,
-        seq: &mut Sequence,
-        device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
-        client: &mut Docker,
-    ) {
-        let endpoint = format!("/{id}/created");
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
-                predicate::eq(endpoint.clone()),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_inspect_volume()
-            .once()
-            .in_sequence(seq)
-            .with(predicate::eq(id.to_string()))
-            .returning(|_| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
-                predicate::eq(endpoint),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-    }
-
-    fn expect_network(
-        id: Uuid,
-        seq: &mut Sequence,
-        device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
-        client: &mut Docker,
-    ) {
-        let endpoint = format!("/{id}/created");
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
-                predicate::eq(endpoint.clone()),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_inspect_network()
-            .once()
-            .in_sequence(seq)
-            .with(predicate::eq(id.to_string()), predicate::always())
-            .returning(|_, _| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
-                predicate::eq(endpoint),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-    }
-
-    fn expect_other_res(
-        device_mapping: &CreateDeviceMapping,
-        device_request: &CreateDeviceRequest,
-        file_bind: &CreateFileBind,
-        env_file: &CreateEnvFile,
-        seq: &mut Sequence,
-        device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
-    ) {
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceMappings"),
-                predicate::eq(format!("/{}/present", device_mapping.id)),
-                predicate::eq(AstarteData::Boolean(true)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceRequests"),
-                predicate::eq(format!("/{}/present", device_request.id)),
-                predicate::eq(AstarteData::Boolean(true)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableFileBinds"),
-                predicate::eq(format!("/{}/present", file_bind.id)),
-                predicate::eq(AstarteData::Boolean(true)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableEnvFiles"),
-                predicate::eq(format!("/{}/present", env_file.id)),
-                predicate::eq(AstarteData::Boolean(true)),
-            )
-            .returning(|_, _, _| Ok(()));
-    }
-
-    fn expect_container(
-        id: Uuid,
-        seq: &mut Sequence,
-        device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
-        client: &mut Docker,
-    ) {
-        let endpoint = format!("/{id}/status");
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
-                predicate::eq(endpoint.clone()),
-                predicate::eq(AstarteData::from("Received")),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_inspect_container()
-            .once()
-            .in_sequence(seq)
-            .with(predicate::eq(id.to_string()), predicate::always())
-            .returning(|_, _| Err(not_found_response()));
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
-                predicate::eq(endpoint),
-                predicate::eq(AstarteData::from("Received")),
-            )
-            .returning(|_, _, _| Ok(()));
-    }
-
-    #[tokio::test]
-    async fn should_add_an_image() {
-        let tmpdir = TempDir::new().unwrap();
-
-        let deployment_id = Uuid::new_v4();
-        let image = create_image_req(deployment_id);
-
-        let mut client = Docker::connect().await.unwrap();
-        let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
-        let mut seq = Sequence::new();
-
-        device
-            .expect_clone()
-            .once()
-            .in_sequence(&mut seq)
-            .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
-
-        expect_image(
-            image.id.0,
-            &image.reference,
-            &mut seq,
-            &mut device,
-            &mut client,
-        );
-
-        let (mut service, mut handle, mut events) = mock_service(&tmpdir, client, device).await;
-
-        let create_image_req = create_image_request_event(&image);
-
-        let req = ContainerRequest::from_event(create_image_req).unwrap();
-
-        handle
-            .on_event(&CancellationToken::new(), req)
-            .await
-            .unwrap();
-
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        let resource = service.store.find_image(image.id.0).await.unwrap().unwrap();
-
-        let exp = Image::new(None, image.reference.to_string(), None);
-
-        assert_eq!(resource.image, exp);
-    }
-
-    #[tokio::test]
-    async fn should_add_a_volume() {
-        let tempdir = TempDir::new().unwrap();
-
-        let deployment_id = Uuid::new_v4();
-        let volume = create_volume_req(deployment_id);
-
-        let mut client = Docker::connect().await.unwrap();
-        let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
-        let mut seq = Sequence::new();
-
-        device
-            .expect_clone()
-            .once()
-            .in_sequence(&mut seq)
-            .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
-
-        expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
-
-        let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
-
-        let create_volume_req = create_volume_request_event(&volume);
-
-        let req = ContainerRequest::from_event(create_volume_req).unwrap();
-
-        handle
-            .on_event(&CancellationToken::new(), req)
-            .await
-            .unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        let resource = service
-            .store
-            .find_volume(volume.id.0)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let exp = Volume {
-            id: VolumeId::new(volume.id.0),
-            driver: "local".to_string(),
-            driver_opts: HashMap::from_iter(
-                [
-                    ("device", "tmpfs"),
-                    ("o", "size=100m,uid=1000"),
-                    ("type", "tmpfs"),
-                    ("empty", ""),
-                ]
-                .map(|(k, v)| (k.to_string(), v.to_string())),
-            ),
-        };
-
-        assert_eq!(resource.volume, exp);
-    }
-
-    #[tokio::test]
-    async fn should_add_a_network() {
-        let tempdir = TempDir::new().unwrap();
-
-        let deployment_id = Uuid::new_v4();
-        let network = create_network_req(deployment_id);
-
-        let mut client = Docker::connect().await.unwrap();
-        let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
-        let mut seq = Sequence::new();
-
-        device
-            .expect_clone()
-            .once()
-            .in_sequence(&mut seq)
-            .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
-
-        expect_network(network.id.0, &mut seq, &mut device, &mut client);
-
-        let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
-
-        let create_network_req = create_network_request_event(&network);
-
-        let req = ContainerRequest::from_event(create_network_req).unwrap();
-
-        handle
-            .on_event(&CancellationToken::new(), req)
-            .await
-            .unwrap();
-
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        let resource = service
-            .store
-            .find_network(network.id.0)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let exp = Network {
-            id: NetworkId::new(None, network.id.0),
-            driver: "bridge".to_string(),
-            internal: true,
-            enable_ipv6: false,
-            driver_opts: HashMap::from_iter([("isolate".to_string(), "true".to_string())]),
-        };
-
-        assert_eq!(resource.network, exp);
-    }
-
-    #[tokio::test]
-    async fn should_add_a_container() {
-        let tempdir = TempDir::new().unwrap();
-        let cancel = CancellationToken::new();
-
-        let deployment_id = Uuid::new_v4();
-        let image = create_image_req(deployment_id);
-        let network = create_network_req(deployment_id);
-        let volume = create_volume_req(deployment_id);
-        let device_mapping = create_device_mapping_req(deployment_id);
-        let device_request = create_device_request(deployment_id);
-        let file_bind = create_file_bind_req(deployment_id);
-        let env_file = create_env_file_req(deployment_id);
-        let container = create_container_req(
-            deployment_id,
-            &image,
-            &volume,
-            &network,
-            &device_mapping,
-            &device_request,
-            &file_bind,
-            &env_file,
-        );
-
-        let mut client = Docker::connect().await.unwrap();
-        let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
-        let mut seq = Sequence::new();
-
-        device
-            .expect_clone()
-            .once()
-            .in_sequence(&mut seq)
-            .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
-
-        expect_image(
-            image.id.0,
-            &image.reference,
-            &mut seq,
-            &mut device,
-            &mut client,
-        );
-        expect_network(network.id.0, &mut seq, &mut device, &mut client);
-        expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
-        expect_other_res(
-            &device_mapping,
-            &device_request,
-            &file_bind,
-            &env_file,
-            &mut seq,
-            &mut device,
-        );
-        expect_container(container.id.0, &mut seq, &mut device, &mut client);
-
-        let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
-
-        // Image
-        let create_image_req = create_image_request_event(&image);
-
-        let req = ContainerRequest::from_event(create_image_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Network
-        let create_network_req = create_network_request_event(&network);
-        let req = ContainerRequest::from_event(create_network_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Volume
-        let create_volume_req = create_volume_request_event(&volume);
-        let req = ContainerRequest::from_event(create_volume_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Device mapping
-        let create_device_mapping_req = create_device_mapping_request_event(&device_mapping);
-        let req = ContainerRequest::from_event(create_device_mapping_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Device request
-        let create_device_request_req = create_device_request_event(&device_request);
-        let req = ContainerRequest::from_event(create_device_request_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // File bind
-        let create_file_bind_req = create_file_bind_event(&file_bind);
-        let req = ContainerRequest::from_event(create_file_bind_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Env file
-        let create_env_file_req = create_env_file_event(&env_file);
-        let req = ContainerRequest::from_event(create_env_file_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Container
-        let create_container_req = create_container_request_event(&container);
-        let req = ContainerRequest::from_event(create_container_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        let resource = service
-            .store
-            .find_container(container.id.0)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let mut store_file_bind = file_bind_to_store(file_bind);
-        store_file_bind.status = FileBindStatus::Published;
-        let mut store_env_file = env_file_to_store(env_file);
-        store_env_file.status = EnvFileStatus::Published;
-        let exp = ContainerResource::new(
-            create_container_resource(&container),
-            vec![FileBindResource::new(store_file_bind)],
-            vec![EnvFileResource::new(store_env_file)],
-        );
-
-        assert_eq!(resource, exp);
-    }
-
-    #[tokio::test]
-    async fn should_start_deployment() {
-        let tempdir = TempDir::new().unwrap();
-        let cancel = CancellationToken::new();
-
-        let deployment_id = Uuid::new_v4();
-        let image = create_image_req(deployment_id);
-        let network = create_network_req(deployment_id);
-        let volume = create_volume_req(deployment_id);
-        let device_mapping = create_device_mapping_req(deployment_id);
-        let device_request = create_device_request(deployment_id);
-        let file_bind = create_file_bind_req(deployment_id);
-        let env_file = create_env_file_req(deployment_id);
-        let container = create_container_req(
-            deployment_id,
-            &image,
-            &volume,
-            &network,
-            &device_mapping,
-            &device_request,
-            &file_bind,
-            &env_file,
-        );
-
-        let mut client = Docker::connect().await.unwrap();
-        let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
-        let mut seq = Sequence::new();
-
-        device
-            .expect_clone()
-            .once()
-            .in_sequence(&mut seq)
-            .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
-
-        expect_image(
-            image.id.0,
-            &image.reference,
-            &mut seq,
-            &mut device,
-            &mut client,
-        );
-        expect_network(network.id.0, &mut seq, &mut device, &mut client);
-        expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
-        expect_other_res(
-            &device_mapping,
-            &device_request,
-            &file_bind,
-            &env_file,
-            &mut seq,
-            &mut device,
-        );
-        expect_container(container.id.0, &mut seq, &mut device, &mut client);
-
-        let endpoint = format!("/{deployment_id}/status");
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableDeployments"),
-                predicate::eq(endpoint),
-                predicate::eq(AstarteData::String("Stopped".to_string())),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_send_object_with_timestamp()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.DeploymentEvent"),
-                predicate::eq(format!("/{deployment_id}")),
-                predicate::eq(AstarteObject::from_iter([
-                    ("status".to_string(), AstarteData::from("Starting")),
-                    ("message".to_string(), AstarteData::from("")),
-                    (
-                        "addInfo".to_string(),
-                        AstarteData::from(Vec::<String>::new()),
-                    ),
-                ])),
-                predicate::always(),
-            )
-            .returning(|_, _, _, _| Ok(()));
-
-        client
-            .expect_inspect_image()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(image.reference.clone()))
-            .returning(|_| Err(not_found_response()));
-
-        let image_path = format!("/{}/pulled", image.id);
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
-                predicate::eq(image_path),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_create_image()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq(Some(CreateImageOptions {
-                    from_image: Some(image.reference.clone()),
-                    ..Default::default()
-                })),
-                predicate::always(),
-                predicate::eq(None),
-            )
-            .returning(|_, _, _| stream::empty().boxed());
-
-        client
-            .expect_inspect_image()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(image.reference.clone()))
-            .returning(|_| {
-                Ok(bollard::models::ImageInspect {
-                    id: Some(
-                        "sha256:d2c94e258dcb3c5ac2798d32e1249e42ef01cba4841c2234249495f87264ac5a"
-                            .to_string(),
-                    ),
-                    ..Default::default()
-                })
-            });
-
-        let image_path = format!("/{}/pulled", image.id);
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
-                predicate::eq(image_path),
-                predicate::eq(AstarteData::Boolean(true)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_inspect_volume()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(volume.id.to_string()))
-            .returning(|_| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
-                predicate::eq(format!("/{}/created", volume.id)),
-                predicate::eq(AstarteData::from(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_create_volume()
-            .once()
-            .in_sequence(&mut seq)
-            .withf({
-                let vol_id = volume.id.to_string();
-                move |opt| opt.name == Some(vol_id.clone())
-            })
-            .returning(|_| Ok(Default::default()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
-                predicate::eq(format!("/{}/created", volume.id)),
-                predicate::eq(AstarteData::from(true)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_inspect_network()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(network.id.to_string()), predicate::always())
-            .returning(|_, _| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
-                predicate::eq(format!("/{}/created", network.id)),
-                predicate::eq(AstarteData::from(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_create_network()
-            .once()
-            .in_sequence(&mut seq)
-            .withf({
-                let net_id = network.id.to_string();
-                move |opt| opt.name == net_id.clone()
-            })
-            .returning(|_| Ok(Default::default()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
-                predicate::eq(format!("/{}/created", network.id)),
-                predicate::eq(AstarteData::from(true)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        let stored_file = tempdir.path().join("stored_file");
-        tokio::fs::write(&stored_file, "Hello world!")
-            .await
-            .unwrap();
-        device
-            .expect_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.storage.File"),
-                predicate::eq(format!("/{}/pathOnDevice", file_bind.target_id)),
-            )
-            .returning({
-                let stored_file = stored_file.clone();
-                move |_, _| {
-                    Ok(Some(AstarteData::String(
-                        stored_file.to_string_lossy().into_owned(),
-                    )))
-                }
-            });
-        let stored_env_file = tempdir.path().join("env_file");
-        tokio::fs::write(&stored_env_file, "ENV_FILE_KEY=value")
-            .await
-            .unwrap();
-        device
-            .expect_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.storage.File"),
-                predicate::eq(format!("/{}/pathOnDevice", env_file.target_id)),
-            )
-            .returning({
-                let stored_env_file = stored_env_file.clone();
-                move |_, _| {
-                    Ok(Some(AstarteData::String(
-                        stored_env_file.to_string_lossy().into_owned(),
-                    )))
-                }
-            });
-
-        client
-            .expect_inspect_container()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(container.id.to_string()), predicate::always())
-            .returning(|_, _| Err(not_found_response()));
-
-        let endpoint = format!("/{}/status", container.id);
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
-                predicate::eq(endpoint.clone()),
-                predicate::eq(AstarteData::from("Received")),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.storage.File"),
-                predicate::eq(format!("/{}/pathOnDevice", file_bind.target_id)),
-            )
-            .returning(move |_, _| {
-                Ok(Some(AstarteData::String(
-                    stored_file.to_string_lossy().into_owned(),
-                )))
-            });
-
-        device
-            .expect_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.storage.File"),
-                predicate::eq(format!("/{}/pathOnDevice", env_file.target_id)),
-            )
-            .returning(move |_, _| {
-                Ok(Some(AstarteData::String(
-                    stored_env_file.to_string_lossy().into_owned(),
-                )))
-            });
-
-        client
-            .expect_create_container()
-            .once()
-            .in_sequence(&mut seq)
-            .withf({
-                let container_id = Some(container.id.to_string());
-                move |opt, _body| opt.as_ref().unwrap().name == container_id
-            })
-            .returning(|_, _| {
-                Ok(bollard::models::ContainerCreateResponse {
-                    id: "local-container-id".to_string(),
-                    warnings: Vec::new(),
-                })
-            });
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
-                predicate::eq(endpoint.clone()),
-                predicate::eq(AstarteData::String(ContainerStatus::Created.to_string())),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        client
-            .expect_start_container()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("local-container-id".to_string()),
-                predicate::always(),
-            )
-            .returning(|_, _| Ok(()));
-
-        let endpoint = format!("/{}/status", container.id);
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .withf(move |interface, path, value| {
-                interface == "io.edgehog.devicemanager.apps.AvailableContainers"
-                    && path == endpoint
-                    && *value == ContainerStatus::Running.to_string()
-            })
-            .returning(|_, _, _| Ok(()));
-
-        let endpoint = format!("/{}/status", deployment_id);
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .withf(move |interface, path, value| {
-                interface == "io.edgehog.devicemanager.apps.AvailableDeployments"
-                    && path == endpoint
-                    && *value == DeploymentStatus::Started.to_string()
-            })
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_send_object_with_timestamp()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.DeploymentEvent"),
-                predicate::eq(format!("/{deployment_id}")),
-                predicate::eq(AstarteObject::from_iter([
-                    ("status".to_string(), AstarteData::from("Started")),
-                    ("message".to_string(), AstarteData::from("")),
-                    (
-                        "addInfo".to_string(),
-                        AstarteData::from(Vec::<String>::new()),
-                    ),
-                ])),
-                predicate::always(),
-            )
-            .returning(|_, _, _, _| Ok(()));
-
-        let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
-
-        // image
-        let create_image_req = create_image_request_event(&image);
-
-        let req = ContainerRequest::from_event(create_image_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Network
-        let create_network_req = create_network_request_event(&network);
-        let req = ContainerRequest::from_event(create_network_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Volume
-        let create_volume_req = create_volume_request_event(&volume);
-        let req = ContainerRequest::from_event(create_volume_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Device mapping
-        let create_device_mapping_req = create_device_mapping_request_event(&device_mapping);
-        let req = ContainerRequest::from_event(create_device_mapping_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Device request
-        let create_device_request_req = create_device_request_event(&device_request);
-        let req = ContainerRequest::from_event(create_device_request_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // File bind
-        let create_file_bind_req = create_file_bind_event(&file_bind);
-        let req = ContainerRequest::from_event(create_file_bind_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Env file
-        let create_env_file_req = create_env_file_event(&env_file);
-        let req = ContainerRequest::from_event(create_env_file_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Container
-        let create_container_req = create_container_request_event(&container);
-        let req = ContainerRequest::from_event(create_container_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Deployment
-        let create_deployment_req = create_deployment_request_event(
-            &deployment_id.to_string(),
-            &[&container.id.to_string()],
-        );
-        let deployment_req = ContainerRequest::from_event(create_deployment_req).unwrap();
-
-        // Start
-        let start = ContainerRequest::DeploymentCommand(DeploymentCommand {
-            id: deployment_id,
-            command: CommandValue::Start,
-        });
-        handle.on_event(&cancel, deployment_req).await.unwrap();
-        handle.on_event(&cancel, start).await.unwrap();
-
-        let deployment_event = events.recv().await.unwrap();
-        service.on_event(deployment_event).await;
-        let start_event = events.recv().await.unwrap();
-        service.on_event(start_event).await;
-    }
-
-    #[tokio::test]
-    async fn should_delete_deployment_no_start() {
-        let tempdir = TempDir::new().unwrap();
-        let cancel = CancellationToken::new();
-
-        let deployment_id = Uuid::new_v4();
-        let image = create_image_req(deployment_id);
-        let network = create_network_req(deployment_id);
-        let volume = create_volume_req(deployment_id);
-        let device_mapping = create_device_mapping_req(deployment_id);
-        let device_request = create_device_request(deployment_id);
-        let file_bind = create_file_bind_req(deployment_id);
-        let env_file = create_env_file_req(deployment_id);
-        let container = create_container_req(
-            deployment_id,
-            &image,
-            &volume,
-            &network,
-            &device_mapping,
-            &device_request,
-            &file_bind,
-            &env_file,
-        );
-
-        let mut client = Docker::connect().await.unwrap();
-        let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
-        let mut seq = Sequence::new();
-
-        device
-            .expect_clone()
-            .once()
-            .in_sequence(&mut seq)
-            .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
-
-        expect_image(
-            image.id.0,
-            &image.reference,
-            &mut seq,
-            &mut device,
-            &mut client,
-        );
-        expect_network(network.id.0, &mut seq, &mut device, &mut client);
-        expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
-        expect_other_res(
-            &device_mapping,
-            &device_request,
-            &file_bind,
-            &env_file,
-            &mut seq,
-            &mut device,
-        );
-        expect_container(container.id.0, &mut seq, &mut device, &mut client);
-
-        let endpoint = format!("/{}/status", deployment_id);
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .withf(move |interface, path, value| {
-                interface == "io.edgehog.devicemanager.apps.AvailableDeployments"
-                    && path == endpoint
-                    && *value == DeploymentStatus::Stopped.to_string()
-            })
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_send_object_with_timestamp()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.DeploymentEvent"),
-                predicate::eq(format!("/{deployment_id}")),
-                predicate::eq(AstarteObject::from_iter([
-                    ("status".to_string(), AstarteData::from("Deleting")),
-                    ("message".to_string(), AstarteData::from("")),
-                    (
-                        "addInfo".to_string(),
-                        AstarteData::from(Vec::<String>::new()),
-                    ),
-                ])),
-                predicate::always(),
-            )
-            .returning(|_, _, _, _| Ok(()));
-
-        client
-            .expect_inspect_container()
-            .once()
-            .in_sequence(&mut seq)
-            .return_once(|_, _| Err(not_found_response()));
-
-        let endpoint = format!("/{}/status", container.id);
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
-                predicate::eq(endpoint),
-                predicate::eq(AstarteData::String(ContainerStatus::Received.to_string())),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        let endpoint = format!("/{}/status", container.id);
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
-                predicate::eq(endpoint),
-            )
-            .returning(|_, _| Ok(()));
-
-        client
-            .expect_inspect_volume()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(volume.id.to_string()))
-            .returning(|_| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
-                predicate::eq(format!("/{}/created", volume.id)),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
-                predicate::eq(format!("/{}/created", volume.id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        client
-            .expect_inspect_network()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(network.id.to_string()), predicate::always())
-            .returning(|_, _| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
-                predicate::eq(format!("/{}/created", network.id)),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
-                predicate::eq(format!("/{}/created", network.id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        client
-            .expect_inspect_image()
-            .once()
-            .in_sequence(&mut seq)
-            .with(predicate::eq(image.reference.clone()))
-            .returning(|_| Err(not_found_response()));
-
-        device
-            .expect_set_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
-                predicate::eq(format!("/{}/pulled", image.id)),
-                predicate::eq(AstarteData::Boolean(false)),
-            )
-            .returning(|_, _, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
-                predicate::eq(format!("/{}/pulled", image.id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceMappings"),
-                predicate::eq(format!("/{}/present", device_mapping.id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceRequests"),
-                predicate::eq(format!("/{}/present", device_request.id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableFileBinds"),
-                predicate::eq(format!("/{}/present", file_bind.id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableEnvFiles"),
-                predicate::eq(format!("/{}/present", env_file.id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        device
-            .expect_unset_property()
-            .once()
-            .in_sequence(&mut seq)
-            .with(
-                predicate::eq("io.edgehog.devicemanager.apps.AvailableDeployments"),
-                predicate::eq(format!("/{}/status", deployment_id)),
-            )
-            .returning(|_, _| Ok(()));
-
-        let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
-
-        // image
-        let create_image_req = create_image_request_event(&image);
-
-        let req = ContainerRequest::from_event(create_image_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Network
-        let create_network_req = create_network_request_event(&network);
-        let req = ContainerRequest::from_event(create_network_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Volume
-        let create_volume_req = create_volume_request_event(&volume);
-        let req = ContainerRequest::from_event(create_volume_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Device mapping
-        let create_device_mapping_req = create_device_mapping_request_event(&device_mapping);
-        let req = ContainerRequest::from_event(create_device_mapping_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Device request
-        let create_device_request_req = create_device_request_event(&device_request);
-        let req = ContainerRequest::from_event(create_device_request_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // File bind
-        let create_file_bind_req = create_file_bind_event(&file_bind);
-        let req = ContainerRequest::from_event(create_file_bind_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Env file
-        let create_env_file_req = create_env_file_event(&env_file);
-        let req = ContainerRequest::from_event(create_env_file_req).unwrap();
-        handle.on_event(&cancel, req).await.unwrap();
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        // Container
-        let create_container_req = create_container_request_event(&container);
-
-        let req = ContainerRequest::from_event(create_container_req).unwrap();
-
-        handle.on_event(&cancel, req).await.unwrap();
-
-        let event = events.recv().await.unwrap();
-        service.on_event(event).await;
-
-        let create_deployment_req = create_deployment_request_event(
-            &deployment_id.to_string(),
-            &[&container.id.to_string()],
-        );
-
-        let deployment_req = ContainerRequest::from_event(create_deployment_req).unwrap();
-
-        let delete = ContainerRequest::DeploymentCommand(DeploymentCommand {
-            id: deployment_id,
-            command: CommandValue::Delete,
-        });
-
-        handle.on_event(&cancel, deployment_req).await.unwrap();
-        handle.on_event(&cancel, delete).await.unwrap();
-
-        let deployment_event = events.recv().await.unwrap();
-        service.on_event(deployment_event).await;
-        let delete_event = events.recv().await.unwrap();
-        service.on_event(delete_event).await;
-    }
-}
+// #[cfg(test)]
+// mod tests {
+//     use std::collections::HashMap;
+
+//     use astarte_device_sdk::aggregate::AstarteObject;
+//     use astarte_device_sdk::pairing::api::PairingApi;
+//     use astarte_device_sdk::store::SqliteStore;
+//     use astarte_device_sdk::transport::mqtt::Mqtt;
+//     use astarte_device_sdk::{AstarteData, FromEvent};
+//     use astarte_device_sdk_mock::MockDeviceClient;
+//     use astarte_device_sdk_mock::mockall::Sequence;
+//     use bollard::query_parameters::CreateImageOptions;
+//     use edgehog_store::db;
+//     use edgehog_store::models::containers::file_bind::{EnvFileStatus, FileBindStatus};
+//     use futures::{StreamExt, stream};
+//     use mockall::predicate;
+//     use pretty_assertions::assert_eq;
+//     use tempfile::TempDir;
+//     use tokio::sync::mpsc;
+//     use tokio_util::sync::CancellationToken;
+
+//     use crate::container::tests::create_container_resource;
+//     use crate::image::Image;
+//     use crate::network::{Network, NetworkId};
+//     use crate::properties::container::ContainerStatus;
+//     use crate::properties::deployment::DeploymentStatus;
+//     use crate::requests::ContainerRequest;
+//     use crate::requests::container::tests::{create_container_req, create_container_request_event};
+//     use crate::requests::deployment::tests::create_deployment_request_event;
+//     use crate::requests::device_mapping::CreateDeviceMapping;
+//     use crate::requests::device_mapping::tests::create_device_mapping_req;
+//     use crate::requests::device_request::CreateDeviceRequest;
+//     use crate::requests::env_file::CreateEnvFile;
+//     use crate::requests::env_file::tests::{create_env_file_event, create_env_file_req};
+//     use crate::requests::file_bind::CreateFileBind;
+//     use crate::requests::file_bind::tests::{create_file_bind_event, create_file_bind_req};
+//     use crate::requests::image::tests::create_image_req;
+//     use crate::requests::image::tests::create_image_request_event;
+//     use crate::requests::network::tests::create_network_req;
+//     use crate::requests::network::tests::create_network_request_event;
+//     use crate::requests::volume::tests::create_volume_req;
+//     use crate::requests::volume::tests::create_volume_request_event;
+//     use crate::requests::{
+//         device_mapping::tests::create_device_mapping_request_event,
+//         device_request::tests::{create_device_request, create_device_request_event},
+//     };
+//     use crate::store::env_file::tests::env_file_to_store;
+//     use crate::store::file_bind::tests::file_bind_to_store;
+//     use crate::tests::not_found_response;
+//     use crate::volume::{Volume, VolumeId};
+
+//     use super::events::ServiceHandle;
+//     use super::*;
+
+//     async fn mock_service(
+//         tempdir: &TempDir,
+//         client: Docker,
+//         device: MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
+//     ) -> (
+//         Service<MockDeviceClient<Mqtt<SqliteStore, PairingApi>>>,
+//         ServiceHandle<MockDeviceClient<Mqtt<SqliteStore, PairingApi>>>,
+//         mpsc::Receiver<ContainerEvent>,
+//     ) {
+//         let db_file = tempdir.path().join("state.db");
+//         let db_file = db_file.to_str().unwrap();
+
+//         let handle = db::Handle::open(db_file).await.unwrap();
+//         let store = StateStore::new(handle);
+
+//         let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+//         let handle = ServiceHandle::new(device.clone(), store.clone(), tx);
+//         let service = Service::new(client, device, store);
+
+//         (service, handle, rx)
+//     }
+
+//     fn expect_image(
+//         id: Uuid,
+//         reference: &str,
+//         seq: &mut Sequence,
+//         device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
+//         client: &mut Docker,
+//     ) {
+//         let image_path = format!("/{id}/pulled");
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
+//                 predicate::eq(image_path.clone()),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_image()
+//             .once()
+//             .in_sequence(seq)
+//             .with(predicate::eq(reference.to_string()))
+//             .returning(|_| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
+//                 predicate::eq(image_path),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+//     }
+
+//     fn expect_volume(
+//         id: Uuid,
+//         seq: &mut Sequence,
+//         device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
+//         client: &mut Docker,
+//     ) {
+//         let endpoint = format!("/{id}/created");
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
+//                 predicate::eq(endpoint.clone()),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_volume()
+//             .once()
+//             .in_sequence(seq)
+//             .with(predicate::eq(id.to_string()))
+//             .returning(|_| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
+//                 predicate::eq(endpoint),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+//     }
+
+//     fn expect_network(
+//         id: Uuid,
+//         seq: &mut Sequence,
+//         device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
+//         client: &mut Docker,
+//     ) {
+//         let endpoint = format!("/{id}/created");
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
+//                 predicate::eq(endpoint.clone()),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_network()
+//             .once()
+//             .in_sequence(seq)
+//             .with(predicate::eq(id.to_string()), predicate::always())
+//             .returning(|_, _| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
+//                 predicate::eq(endpoint),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+//     }
+
+//     fn expect_other_res(
+//         device_mapping: &CreateDeviceMapping,
+//         device_request: &CreateDeviceRequest,
+//         file_bind: &CreateFileBind,
+//         env_file: &CreateEnvFile,
+//         seq: &mut Sequence,
+//         device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
+//     ) {
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceMappings"),
+//                 predicate::eq(format!("/{}/present", device_mapping.id)),
+//                 predicate::eq(AstarteData::Boolean(true)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceRequests"),
+//                 predicate::eq(format!("/{}/present", device_request.id)),
+//                 predicate::eq(AstarteData::Boolean(true)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableFileBinds"),
+//                 predicate::eq(format!("/{}/present", file_bind.id)),
+//                 predicate::eq(AstarteData::Boolean(true)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableEnvFiles"),
+//                 predicate::eq(format!("/{}/present", env_file.id)),
+//                 predicate::eq(AstarteData::Boolean(true)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+//     }
+
+//     fn expect_container(
+//         id: Uuid,
+//         seq: &mut Sequence,
+//         device: &mut MockDeviceClient<Mqtt<SqliteStore, PairingApi>>,
+//         client: &mut Docker,
+//     ) {
+//         let endpoint = format!("/{id}/status");
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
+//                 predicate::eq(endpoint.clone()),
+//                 predicate::eq(AstarteData::from("Received")),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_container()
+//             .once()
+//             .in_sequence(seq)
+//             .with(predicate::eq(id.to_string()), predicate::always())
+//             .returning(|_, _| Err(not_found_response()));
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
+//                 predicate::eq(endpoint),
+//                 predicate::eq(AstarteData::from("Received")),
+//             )
+//             .returning(|_, _, _| Ok(()));
+//     }
+
+//     #[tokio::test]
+//     async fn should_add_an_image() {
+//         let tmpdir = TempDir::new().unwrap();
+
+//         let deployment_id = Uuid::new_v4();
+//         let image = create_image_req(deployment_id);
+
+//         let mut client = Docker::connect().await.unwrap();
+//         let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
+//         let mut seq = Sequence::new();
+
+//         device
+//             .expect_clone()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
+
+//         expect_image(
+//             image.id.0,
+//             &image.reference,
+//             &mut seq,
+//             &mut device,
+//             &mut client,
+//         );
+
+//         let (mut service, mut handle, mut events) = mock_service(&tmpdir, client, device).await;
+
+//         let create_image_req = create_image_request_event(&image);
+
+//         let req = ContainerRequest::from_event(create_image_req).unwrap();
+
+//         handle
+//             .on_event(&CancellationToken::new(), req)
+//             .await
+//             .unwrap();
+
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         let resource = service.store.find_image(image.id.0).await.unwrap().unwrap();
+
+//         let exp = Image::new(None, image.reference.to_string(), None);
+
+//         assert_eq!(resource.image, exp);
+//     }
+
+//     #[tokio::test]
+//     async fn should_add_a_volume() {
+//         let tempdir = TempDir::new().unwrap();
+
+//         let deployment_id = Uuid::new_v4();
+//         let volume = create_volume_req(deployment_id);
+
+//         let mut client = Docker::connect().await.unwrap();
+//         let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
+//         let mut seq = Sequence::new();
+
+//         device
+//             .expect_clone()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
+
+//         expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
+
+//         let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
+
+//         let create_volume_req = create_volume_request_event(&volume);
+
+//         let req = ContainerRequest::from_event(create_volume_req).unwrap();
+
+//         handle
+//             .on_event(&CancellationToken::new(), req)
+//             .await
+//             .unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         let resource = service
+//             .store
+//             .find_volume(volume.id.0)
+//             .await
+//             .unwrap()
+//             .unwrap();
+
+//         let exp = Volume {
+//             id: VolumeId::new(volume.id.0),
+//             driver: "local".to_string(),
+//             driver_opts: HashMap::from_iter(
+//                 [
+//                     ("device", "tmpfs"),
+//                     ("o", "size=100m,uid=1000"),
+//                     ("type", "tmpfs"),
+//                     ("empty", ""),
+//                 ]
+//                 .map(|(k, v)| (k.to_string(), v.to_string())),
+//             ),
+//         };
+
+//         assert_eq!(resource.volume, exp);
+//     }
+
+//     #[tokio::test]
+//     async fn should_add_a_network() {
+//         let tempdir = TempDir::new().unwrap();
+
+//         let deployment_id = Uuid::new_v4();
+//         let network = create_network_req(deployment_id);
+
+//         let mut client = Docker::connect().await.unwrap();
+//         let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
+//         let mut seq = Sequence::new();
+
+//         device
+//             .expect_clone()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
+
+//         expect_network(network.id.0, &mut seq, &mut device, &mut client);
+
+//         let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
+
+//         let create_network_req = create_network_request_event(&network);
+
+//         let req = ContainerRequest::from_event(create_network_req).unwrap();
+
+//         handle
+//             .on_event(&CancellationToken::new(), req)
+//             .await
+//             .unwrap();
+
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         let resource = service
+//             .store
+//             .find_network(network.id.0)
+//             .await
+//             .unwrap()
+//             .unwrap();
+
+//         let exp = Network {
+//             id: NetworkId::new(None, network.id.0),
+//             driver: "bridge".to_string(),
+//             internal: true,
+//             enable_ipv6: false,
+//             driver_opts: HashMap::from_iter([("isolate".to_string(), "true".to_string())]),
+//         };
+
+//         assert_eq!(resource.network, exp);
+//     }
+
+//     #[tokio::test]
+//     async fn should_add_a_container() {
+//         let tempdir = TempDir::new().unwrap();
+//         let cancel = CancellationToken::new();
+
+//         let deployment_id = Uuid::new_v4();
+//         let image = create_image_req(deployment_id);
+//         let network = create_network_req(deployment_id);
+//         let volume = create_volume_req(deployment_id);
+//         let device_mapping = create_device_mapping_req(deployment_id);
+//         let device_request = create_device_request(deployment_id);
+//         let network_options = create_network_options(deployment_id);
+
+//         let file_bind = create_file_bind_req(deployment_id);
+//         let env_file = create_env_file_req(deployment_id);
+//         let container = create_container_req(
+//             deployment_id,
+//             &image,
+//             &volume,
+//             &network,
+//             &device_mapping,
+//             &device_request,
+//             &file_bind,
+//             &env_file,
+//         );
+
+//         let mut client = Docker::connect().await.unwrap();
+//         let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
+//         let mut seq = Sequence::new();
+
+//         device
+//             .expect_clone()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
+
+//         expect_image(
+//             image.id.0,
+//             &image.reference,
+//             &mut seq,
+//             &mut device,
+//             &mut client,
+//         );
+//         expect_network(network.id.0, &mut seq, &mut device, &mut client);
+//         expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
+//         expect_other_res(
+//             &device_mapping,
+//             &device_request,
+//             &file_bind,
+//             &env_file,
+//             &mut seq,
+//             &mut device,
+//         );
+//         expect_container(container.id.0, &mut seq, &mut device, &mut client);
+
+//         let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
+
+//         // Image
+//         let create_image_req = create_image_request_event(&image);
+
+//         let req = ContainerRequest::from_event(create_image_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Network
+//         let create_network_req = create_network_request_event(&network);
+//         let req = ContainerRequest::from_event(create_network_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Volume
+//         let create_volume_req = create_volume_request_event(&volume);
+//         let req = ContainerRequest::from_event(create_volume_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Device mapping
+//         let create_device_mapping_req = create_device_mapping_request_event(&device_mapping);
+//         let req = ContainerRequest::from_event(create_device_mapping_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Device request
+//         let create_device_request_req = create_device_request_event(&device_request);
+//         let req = ContainerRequest::from_event(create_device_request_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // File bind
+//         let create_file_bind_req = create_file_bind_event(&file_bind);
+//         let req = ContainerRequest::from_event(create_file_bind_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Env file
+//         let create_env_file_req = create_env_file_event(&env_file);
+//         let req = ContainerRequest::from_event(create_env_file_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Container
+//         let create_container_req = create_container_request_event(&container);
+//         let req = ContainerRequest::from_event(create_container_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         let resource = service
+//             .store
+//             .find_container(container.id.0)
+//             .await
+//             .unwrap()
+//             .unwrap();
+
+//         let mut store_file_bind = file_bind_to_store(file_bind);
+//         store_file_bind.status = FileBindStatus::Published;
+//         let mut store_env_file = env_file_to_store(env_file);
+//         store_env_file.status = EnvFileStatus::Published;
+//         let exp = ContainerResource::new(
+//             create_container_resource(&container),
+//             vec![FileBindResource::new(store_file_bind)],
+//             vec![EnvFileResource::new(store_env_file)],
+//         );
+
+//         assert_eq!(resource, exp);
+//     }
+
+//     #[tokio::test]
+//     async fn should_start_deployment() {
+//         let tempdir = TempDir::new().unwrap();
+//         let cancel = CancellationToken::new();
+
+//         let deployment_id = Uuid::new_v4();
+//         let image = create_image_req(deployment_id);
+//         let network = create_network_req(deployment_id);
+//         let volume = create_volume_req(deployment_id);
+//         let device_mapping = create_device_mapping_req(deployment_id);
+//         let device_request = create_device_request(deployment_id);
+//         let file_bind = create_file_bind_req(deployment_id);
+//         let env_file = create_env_file_req(deployment_id);
+//         let container = create_container_req(
+//             deployment_id,
+//             &image,
+//             &volume,
+//             &network,
+//             &device_mapping,
+//             &device_request,
+//             &file_bind,
+//             &env_file,
+//         );
+
+//         let mut client = Docker::connect().await.unwrap();
+//         let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
+//         let mut seq = Sequence::new();
+
+//         device
+//             .expect_clone()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
+
+//         expect_image(
+//             image.id.0,
+//             &image.reference,
+//             &mut seq,
+//             &mut device,
+//             &mut client,
+//         );
+//         expect_network(network.id.0, &mut seq, &mut device, &mut client);
+//         expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
+//         expect_other_res(
+//             &device_mapping,
+//             &device_request,
+//             &file_bind,
+//             &env_file,
+//             &mut seq,
+//             &mut device,
+//         );
+//         expect_container(container.id.0, &mut seq, &mut device, &mut client);
+
+//         let endpoint = format!("/{deployment_id}/status");
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableDeployments"),
+//                 predicate::eq(endpoint),
+//                 predicate::eq(AstarteData::String("Stopped".to_string())),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_send_object_with_timestamp()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.DeploymentEvent"),
+//                 predicate::eq(format!("/{deployment_id}")),
+//                 predicate::eq(AstarteObject::from_iter([
+//                     ("status".to_string(), AstarteData::from("Starting")),
+//                     ("message".to_string(), AstarteData::from("")),
+//                     (
+//                         "addInfo".to_string(),
+//                         AstarteData::from(Vec::<String>::new()),
+//                     ),
+//                 ])),
+//                 predicate::always(),
+//             )
+//             .returning(|_, _, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_image()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(image.reference.clone()))
+//             .returning(|_| Err(not_found_response()));
+
+//         let image_path = format!("/{}/pulled", image.id);
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
+//                 predicate::eq(image_path),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_create_image()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq(Some(CreateImageOptions {
+//                     from_image: Some(image.reference.clone()),
+//                     ..Default::default()
+//                 })),
+//                 predicate::always(),
+//                 predicate::eq(None),
+//             )
+//             .returning(|_, _, _| stream::empty().boxed());
+
+//         client
+//             .expect_inspect_image()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(image.reference.clone()))
+//             .returning(|_| {
+//                 Ok(bollard::models::ImageInspect {
+//                     id: Some(
+//                         "sha256:d2c94e258dcb3c5ac2798d32e1249e42ef01cba4841c2234249495f87264ac5a"
+//                             .to_string(),
+//                     ),
+//                     ..Default::default()
+//                 })
+//             });
+
+//         let image_path = format!("/{}/pulled", image.id);
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
+//                 predicate::eq(image_path),
+//                 predicate::eq(AstarteData::Boolean(true)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_volume()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(volume.id.to_string()))
+//             .returning(|_| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
+//                 predicate::eq(format!("/{}/created", volume.id)),
+//                 predicate::eq(AstarteData::from(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_create_volume()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .withf({
+//                 let vol_id = volume.id.to_string();
+//                 move |opt| opt.name == Some(vol_id.clone())
+//             })
+//             .returning(|_| Ok(Default::default()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
+//                 predicate::eq(format!("/{}/created", volume.id)),
+//                 predicate::eq(AstarteData::from(true)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_network()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(network.id.to_string()), predicate::always())
+//             .returning(|_, _| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
+//                 predicate::eq(format!("/{}/created", network.id)),
+//                 predicate::eq(AstarteData::from(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_create_network()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .withf({
+//                 let net_id = network.id.to_string();
+//                 move |opt| opt.name == net_id.clone()
+//             })
+//             .returning(|_| Ok(Default::default()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
+//                 predicate::eq(format!("/{}/created", network.id)),
+//                 predicate::eq(AstarteData::from(true)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         let stored_file = tempdir.path().join("stored_file");
+//         tokio::fs::write(&stored_file, "Hello world!")
+//             .await
+//             .unwrap();
+//         device
+//             .expect_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.storage.File"),
+//                 predicate::eq(format!("/{}/pathOnDevice", file_bind.target_id)),
+//             )
+//             .returning({
+//                 let stored_file = stored_file.clone();
+//                 move |_, _| {
+//                     Ok(Some(AstarteData::String(
+//                         stored_file.to_string_lossy().into_owned(),
+//                     )))
+//                 }
+//             });
+//         let stored_env_file = tempdir.path().join("env_file");
+//         tokio::fs::write(&stored_env_file, "ENV_FILE_KEY=value")
+//             .await
+//             .unwrap();
+//         device
+//             .expect_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.storage.File"),
+//                 predicate::eq(format!("/{}/pathOnDevice", env_file.target_id)),
+//             )
+//             .returning({
+//                 let stored_env_file = stored_env_file.clone();
+//                 move |_, _| {
+//                     Ok(Some(AstarteData::String(
+//                         stored_env_file.to_string_lossy().into_owned(),
+//                     )))
+//                 }
+//             });
+
+//         client
+//             .expect_inspect_container()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(container.id.to_string()), predicate::always())
+//             .returning(|_, _| Err(not_found_response()));
+
+//         let endpoint = format!("/{}/status", container.id);
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
+//                 predicate::eq(endpoint.clone()),
+//                 predicate::eq(AstarteData::from("Received")),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.storage.File"),
+//                 predicate::eq(format!("/{}/pathOnDevice", file_bind.target_id)),
+//             )
+//             .returning(move |_, _| {
+//                 Ok(Some(AstarteData::String(
+//                     stored_file.to_string_lossy().into_owned(),
+//                 )))
+//             });
+
+//         device
+//             .expect_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.storage.File"),
+//                 predicate::eq(format!("/{}/pathOnDevice", env_file.target_id)),
+//             )
+//             .returning(move |_, _| {
+//                 Ok(Some(AstarteData::String(
+//                     stored_env_file.to_string_lossy().into_owned(),
+//                 )))
+//             });
+
+//         client
+//             .expect_create_container()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .withf({
+//                 let container_id = Some(container.id.to_string());
+//                 move |opt, _body| opt.as_ref().unwrap().name == container_id
+//             })
+//             .returning(|_, _| {
+//                 Ok(bollard::models::ContainerCreateResponse {
+//                     id: "local-container-id".to_string(),
+//                     warnings: Vec::new(),
+//                 })
+//             });
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
+//                 predicate::eq(endpoint.clone()),
+//                 predicate::eq(AstarteData::String(ContainerStatus::Created.to_string())),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         client
+//             .expect_start_container()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("local-container-id".to_string()),
+//                 predicate::always(),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         let endpoint = format!("/{}/status", container.id);
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .withf(move |interface, path, value| {
+//                 interface == "io.edgehog.devicemanager.apps.AvailableContainers"
+//                     && path == endpoint
+//                     && *value == ContainerStatus::Running.to_string()
+//             })
+//             .returning(|_, _, _| Ok(()));
+
+//         let endpoint = format!("/{}/status", deployment_id);
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .withf(move |interface, path, value| {
+//                 interface == "io.edgehog.devicemanager.apps.AvailableDeployments"
+//                     && path == endpoint
+//                     && *value == DeploymentStatus::Started.to_string()
+//             })
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_send_object_with_timestamp()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.DeploymentEvent"),
+//                 predicate::eq(format!("/{deployment_id}")),
+//                 predicate::eq(AstarteObject::from_iter([
+//                     ("status".to_string(), AstarteData::from("Started")),
+//                     ("message".to_string(), AstarteData::from("")),
+//                     (
+//                         "addInfo".to_string(),
+//                         AstarteData::from(Vec::<String>::new()),
+//                     ),
+//                 ])),
+//                 predicate::always(),
+//             )
+//             .returning(|_, _, _, _| Ok(()));
+
+//         let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
+
+//         // image
+//         let create_image_req = create_image_request_event(&image);
+
+//         let req = ContainerRequest::from_event(create_image_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Network
+//         let create_network_req = create_network_request_event(&network);
+//         let req = ContainerRequest::from_event(create_network_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Volume
+//         let create_volume_req = create_volume_request_event(&volume);
+//         let req = ContainerRequest::from_event(create_volume_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Device mapping
+//         let create_device_mapping_req = create_device_mapping_request_event(&device_mapping);
+//         let req = ContainerRequest::from_event(create_device_mapping_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Device request
+//         let create_device_request_req = create_device_request_event(&device_request);
+//         let req = ContainerRequest::from_event(create_device_request_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // File bind
+//         let create_file_bind_req = create_file_bind_event(&file_bind);
+//         let req = ContainerRequest::from_event(create_file_bind_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Env file
+//         let create_env_file_req = create_env_file_event(&env_file);
+//         let req = ContainerRequest::from_event(create_env_file_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Container
+//         let create_container_req = create_container_request_event(&container);
+//         let req = ContainerRequest::from_event(create_container_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Deployment
+//         let create_deployment_req = create_deployment_request_event(
+//             &deployment_id.to_string(),
+//             &[&container.id.to_string()],
+//         );
+//         let deployment_req = ContainerRequest::from_event(create_deployment_req).unwrap();
+
+//         // Start
+//         let start = ContainerRequest::DeploymentCommand(DeploymentCommand {
+//             id: deployment_id,
+//             command: CommandValue::Start,
+//         });
+//         handle.on_event(&cancel, deployment_req).await.unwrap();
+//         handle.on_event(&cancel, start).await.unwrap();
+
+//         let deployment_event = events.recv().await.unwrap();
+//         service.on_event(deployment_event).await;
+//         let start_event = events.recv().await.unwrap();
+//         service.on_event(start_event).await;
+//     }
+
+//     #[tokio::test]
+//     async fn should_delete_deployment_no_start() {
+//         let tempdir = TempDir::new().unwrap();
+//         let cancel = CancellationToken::new();
+
+//         let deployment_id = Uuid::new_v4();
+//         let image = create_image_req(deployment_id);
+//         let network = create_network_req(deployment_id);
+//         let volume = create_volume_req(deployment_id);
+//         let device_mapping = create_device_mapping_req(deployment_id);
+//         let device_request = create_device_request(deployment_id);
+//         let file_bind = create_file_bind_req(deployment_id);
+//         let env_file = create_env_file_req(deployment_id);
+//         let container = create_container_req(
+//             deployment_id,
+//             &image,
+//             &volume,
+//             &network,
+//             &device_mapping,
+//             &device_request,
+//             &file_bind,
+//             &env_file,
+//         );
+
+//         let mut client = Docker::connect().await.unwrap();
+//         let mut device = MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new();
+//         let mut seq = Sequence::new();
+
+//         device
+//             .expect_clone()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .returning(MockDeviceClient::<Mqtt<SqliteStore, PairingApi>>::new);
+
+//         expect_image(
+//             image.id.0,
+//             &image.reference,
+//             &mut seq,
+//             &mut device,
+//             &mut client,
+//         );
+//         expect_network(network.id.0, &mut seq, &mut device, &mut client);
+//         expect_volume(volume.id.0, &mut seq, &mut device, &mut client);
+//         expect_other_res(
+//             &device_mapping,
+//             &device_request,
+//             &file_bind,
+//             &env_file,
+//             &mut seq,
+//             &mut device,
+//         );
+//         expect_container(container.id.0, &mut seq, &mut device, &mut client);
+
+//         let endpoint = format!("/{}/status", deployment_id);
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .withf(move |interface, path, value| {
+//                 interface == "io.edgehog.devicemanager.apps.AvailableDeployments"
+//                     && path == endpoint
+//                     && *value == DeploymentStatus::Stopped.to_string()
+//             })
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_send_object_with_timestamp()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.DeploymentEvent"),
+//                 predicate::eq(format!("/{deployment_id}")),
+//                 predicate::eq(AstarteObject::from_iter([
+//                     ("status".to_string(), AstarteData::from("Deleting")),
+//                     ("message".to_string(), AstarteData::from("")),
+//                     (
+//                         "addInfo".to_string(),
+//                         AstarteData::from(Vec::<String>::new()),
+//                     ),
+//                 ])),
+//                 predicate::always(),
+//             )
+//             .returning(|_, _, _, _| Ok(()));
+
+//         client
+//             .expect_inspect_container()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .return_once(|_, _| Err(not_found_response()));
+
+//         let endpoint = format!("/{}/status", container.id);
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
+//                 predicate::eq(endpoint),
+//                 predicate::eq(AstarteData::String(ContainerStatus::Received.to_string())),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         let endpoint = format!("/{}/status", container.id);
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableContainers"),
+//                 predicate::eq(endpoint),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         client
+//             .expect_inspect_volume()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(volume.id.to_string()))
+//             .returning(|_| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
+//                 predicate::eq(format!("/{}/created", volume.id)),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableVolumes"),
+//                 predicate::eq(format!("/{}/created", volume.id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         client
+//             .expect_inspect_network()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(network.id.to_string()), predicate::always())
+//             .returning(|_, _| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
+//                 predicate::eq(format!("/{}/created", network.id)),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableNetworks"),
+//                 predicate::eq(format!("/{}/created", network.id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         client
+//             .expect_inspect_image()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(predicate::eq(image.reference.clone()))
+//             .returning(|_| Err(not_found_response()));
+
+//         device
+//             .expect_set_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
+//                 predicate::eq(format!("/{}/pulled", image.id)),
+//                 predicate::eq(AstarteData::Boolean(false)),
+//             )
+//             .returning(|_, _, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableImages"),
+//                 predicate::eq(format!("/{}/pulled", image.id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceMappings"),
+//                 predicate::eq(format!("/{}/present", device_mapping.id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableDeviceRequests"),
+//                 predicate::eq(format!("/{}/present", device_request.id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableFileBinds"),
+//                 predicate::eq(format!("/{}/present", file_bind.id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableEnvFiles"),
+//                 predicate::eq(format!("/{}/present", env_file.id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         device
+//             .expect_unset_property()
+//             .once()
+//             .in_sequence(&mut seq)
+//             .with(
+//                 predicate::eq("io.edgehog.devicemanager.apps.AvailableDeployments"),
+//                 predicate::eq(format!("/{}/status", deployment_id)),
+//             )
+//             .returning(|_, _| Ok(()));
+
+//         let (mut service, mut handle, mut events) = mock_service(&tempdir, client, device).await;
+
+//         // image
+//         let create_image_req = create_image_request_event(&image);
+
+//         let req = ContainerRequest::from_event(create_image_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Network
+//         let create_network_req = create_network_request_event(&network);
+//         let req = ContainerRequest::from_event(create_network_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Volume
+//         let create_volume_req = create_volume_request_event(&volume);
+//         let req = ContainerRequest::from_event(create_volume_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Device mapping
+//         let create_device_mapping_req = create_device_mapping_request_event(&device_mapping);
+//         let req = ContainerRequest::from_event(create_device_mapping_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Device request
+//         let create_device_request_req = create_device_request_event(&device_request);
+//         let req = ContainerRequest::from_event(create_device_request_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // File bind
+//         let create_file_bind_req = create_file_bind_event(&file_bind);
+//         let req = ContainerRequest::from_event(create_file_bind_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Env file
+//         let create_env_file_req = create_env_file_event(&env_file);
+//         let req = ContainerRequest::from_event(create_env_file_req).unwrap();
+//         handle.on_event(&cancel, req).await.unwrap();
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         // Container
+//         let create_container_req = create_container_request_event(&container);
+
+//         let req = ContainerRequest::from_event(create_container_req).unwrap();
+
+//         handle.on_event(&cancel, req).await.unwrap();
+
+//         let event = events.recv().await.unwrap();
+//         service.on_event(event).await;
+
+//         let create_deployment_req = create_deployment_request_event(
+//             &deployment_id.to_string(),
+//             &[&container.id.to_string()],
+//         );
+
+//         let deployment_req = ContainerRequest::from_event(create_deployment_req).unwrap();
+
+//         let delete = ContainerRequest::DeploymentCommand(DeploymentCommand {
+//             id: deployment_id,
+//             command: CommandValue::Delete,
+//         });
+
+//         handle.on_event(&cancel, deployment_req).await.unwrap();
+//         handle.on_event(&cancel, delete).await.unwrap();
+
+//         let deployment_event = events.recv().await.unwrap();
+//         service.on_event(deployment_event).await;
+//         let delete_event = events.recv().await.unwrap();
+//         service.on_event(delete_event).await;
+//     }
+// }

@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug e2e-test-containers",
+            "program": "${workspaceFolder}/target/debug/e2e-test-containers",
+            "args": [
+                "send",
+                "--config",
+                "../edgehog-config.toml",
+                "--token",
+                "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3OTQ0NDEyMjAsImlhdCI6MTc5NDQxMjQyMCwiYV9hZWEiOlsiLio6Oi4qIl0sImFfY2giOlsiSk9JTjo6LioiLCJXQVRDSDo6LioiXSwiYV9mIjpbIi4qOjouKiJdLCJhX3JtYSI6WyIuKjo6LioiXSwiYV9wYSI6WyIuKjo6LioiXX0.gPCxUCfqNFgArcRt83UuDIXnhKg50rK-GJS6-pY6E6CdGCc7TWKHmSJa5OxNZoWx0oblPyG_V2C1GQY52-zaKg",
+                "e2e-test-containers/assets/data.json"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        }
+    ]
+}

@@ -37,6 +37,7 @@ use crate::models::containers::device_mapping::DeviceMapping;
 use crate::models::containers::device_request::DeviceRequest;
 use crate::models::containers::image::Image;
 use crate::models::containers::network::Network;
+use crate::models::containers::network_options::NetworkOptions;
 use crate::models::containers::volume::Volume;
 use crate::models::{ExistsFilterById, QueryModel};
 use crate::schema::containers::{
@@ -1130,6 +1131,69 @@ impl From<ContainerDeviceRequest> for ContainerMissingDeviceRequest {
         }
     }
 }
+
+// /// network options used by a container
+// #[derive(Debug, Clone, Copy, Insertable, Queryable, Associations, Selectable, PartialEq, Eq)]
+// #[diesel(table_name = crate::schema::containers::container_network_options)]
+// #[diesel(belongs_to(Container<'_>))]
+// #[diesel(belongs_to(NetworkOptions))]
+// #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+// pub struct ContainerNetworkOptions {
+//     /// [`Container`] id
+//     pub container_id: SqlUuid,
+//     /// [`DeviceRequest`] id
+//     pub network_options_id: SqlUuid,
+// }
+
+// /// Missing network options for a container
+// #[derive(Debug, Clone, Copy, Insertable, Queryable, Associations, Selectable)]
+// #[diesel(table_name = crate::schema::containers::container_missing_network_options)]
+// #[diesel(belongs_to(Container<'_>))]
+// #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+// pub struct ContainerMissingNetworkOptions {
+//     /// [`Container`] id
+//     pub container_id: SqlUuid,
+//     /// [`DeviceRequest`] id
+//     pub network_options_id: SqlUuid,
+// }
+
+// type ContainerMissingNetworkOptionsByNetworkOptions<'a> =
+//     Eq<container_missing_network_options::network_options_id, &'a SqlUuid>;
+// type ContainerMissingNetworkOptionsFilterByNetworkOptions<'a> = Filter<
+//     container_missing_network_options::table,
+//     ContainerMissingNetworkOptionsByNetworkOptions<'a>,
+// >;
+
+// impl ContainerMissingNetworkOptions {
+//     /// Returns the filter container_missing_device_request table by id.
+//     pub fn by_network_options(
+//         network_options_id: &SqlUuid,
+//     ) -> ContainerMissingNetworkOptionsByNetworkOptions<'_> {
+//         container_missing_network_options::network_options_id.eq(network_options_id)
+//     }
+
+//     /// Returns the filtered container_missing_network_options table by id.
+//     pub fn find_by_network_options(
+//         network_options_id: &SqlUuid,
+//     ) -> ContainerMissingNetworkOptionsFilterByNetworkOptions<'_> {
+//         container_missing_network_options::table
+//             .filter(Self::by_network_options(network_options_id))
+//     }
+// }
+
+// impl From<ContainerNetworkOptions> for ContainerMissingNetworkOptions {
+//     fn from(
+//         ContainerNetworkOptions {
+//             container_id,
+//             network_options_id,
+//         }: ContainerNetworkOptions,
+//     ) -> Self {
+//         Self {
+//             container_id,
+//             network_options_id,
+//         }
+//     }
+// }
 
 #[cfg(test)]
 mod tests {

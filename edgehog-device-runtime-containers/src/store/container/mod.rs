@@ -34,6 +34,8 @@ use edgehog_store::models::containers::container::{
 use edgehog_store::models::containers::container::{ContainerStatus, ContainerUlimit};
 use edgehog_store::models::containers::device_mapping::DeviceMapping;
 use edgehog_store::models::containers::device_request::DeviceRequest;
+use edgehog_store::models::containers::network_options::NetworkOptions;
+
 use edgehog_store::models::containers::file_bind::{EnvFile, FileBind};
 use edgehog_store::schema::containers::{
     container_add_capabilities, container_binds, container_blkio_device_read_bps,
@@ -48,9 +50,9 @@ use edgehog_store::schema::containers::{
     container_missing_env_files, container_missing_file_binds, container_missing_networks,
     container_missing_volumes, container_networks, container_port_bindings,
     container_readonly_paths, container_securityopts, container_storage_options, container_sysctls,
-    container_tmpfs, container_ulimits, containers, device_requests, images,
+    container_tmpfs, container_ulimits, containers, device_requests, images, network_options,
 };
-use tracing::{debug, instrument};
+use tracing::{debug, info, instrument};
 use uuid::Uuid;
 
 use crate::docker::container::Container as RuntimeContainer;
@@ -320,6 +322,13 @@ impl StateStore {
                     resource.add_device_request(device_request);
                 }
 
+                let network_options_list = network_options::table
+                    .filter(network_options::container_id.eq(&id))
+                    .load::<NetworkOptions>(reader)?;
+                if !network_options_list.is_empty() {
+                    resource.add_network_options(dbg!(network_options_list));
+                }
+
                 let cmds = container_cmds::table
                     .select(container_cmds::cmd)
                     .filter(container_cmds::container_id.eq(&id))
@@ -566,6 +575,7 @@ fn has_missing_env_files(
 #[cfg(test)]
 pub(crate) mod tests {
     use edgehog_store::db;
+    use edgehog_store::models::containers::network_options;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
 
@@ -576,6 +586,7 @@ pub(crate) mod tests {
     use crate::requests::file_bind::tests::create_file_bind_req;
     use crate::requests::image::tests::create_image_req;
     use crate::requests::network::tests::create_network_req;
+    use crate::requests::network_options::tests::create_network_options_req;
     use crate::requests::volume::tests::create_volume_req;
     use crate::store::container::create::tests::stored_container_full;
 
@@ -620,10 +631,15 @@ pub(crate) mod tests {
             &network,
             &device_mapping,
             &device_request,
+            // &network_options,
             &file_bind,
             &env_file,
         );
-
+        let network_options = create_network_options_req(
+            deployment_id,
+            Uuid::from(container.id),
+            Uuid::from(network.id),
+        );
         let mut exp = stored_container_full(container.id.0, &image);
         exp.status = ContainerStatus::Published;
 
@@ -669,8 +685,14 @@ pub(crate) mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //   &network_options,
             &file_bind,
             &env_file,
+        );
+        let network_options = create_network_options_req(
+            deployment_id,
+            Uuid::from(container.id),
+            Uuid::from(network.id),
         );
 
         let exp = stored_container_full(container.id.0, &image);
@@ -717,10 +739,16 @@ pub(crate) mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //     &network_options,
             &file_bind,
             &env_file,
         );
 
+        let network_options = create_network_options_req(
+            deployment_id,
+            Uuid::from(container.id),
+            Uuid::from(network.id),
+        );
         let exp = stored_container_full(container.id.0, &image);
 
         store.create_container(Box::new(container)).await.unwrap();

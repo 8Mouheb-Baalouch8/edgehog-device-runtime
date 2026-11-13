@@ -1,0 +1,15 @@
+    {
+        "events": [
+            {
+                "interface": "io.edgehog.devicemanager.apps.CreateNetworkRequest",
+                "path": "/network",
+                "data": {
+                    "id": "78549b2b-3888-4976-8bfe-236afab0f91e",
+                    "deploymentId": "6a9b6d3c-4894-4fd0-af1d-44b326282c19",
+                    "driver": "bridge",
+                    "internal": false,
+                    "enableIpv6": false
+                }
+            }
+        ]
+    }

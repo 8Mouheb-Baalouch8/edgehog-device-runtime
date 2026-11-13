@@ -44,6 +44,7 @@ pub struct CreateContainer {
     pub(crate) volume_ids: Option<VecReqUuid>,
     pub(crate) device_mapping_ids: Option<VecReqUuid>,
     pub(crate) device_request_ids: Option<VecReqUuid>,
+    //   pub(crate) network_options_ids: Option<VecReqUuid>,
     pub(crate) file_bind_ids: Option<VecReqUuid>,
     pub(crate) env_file_ids: Option<VecReqUuid>,
     pub(crate) hostname: Option<String>,
@@ -252,6 +253,8 @@ pub(crate) mod tests {
     use crate::requests::image::tests::create_image_req;
     use crate::requests::network::CreateNetwork;
     use crate::requests::network::tests::create_network_req;
+    use crate::requests::network_options::CreateNetworkOptions;
+    use crate::requests::network_options::tests::create_network_options_req;
     use crate::requests::volume::CreateVolume;
     use crate::requests::volume::tests::create_volume_req;
 
@@ -265,6 +268,7 @@ pub(crate) mod tests {
         network: &CreateNetwork,
         device_mapping: &CreateDeviceMapping,
         device_request: &CreateDeviceRequest,
+        //        network_options: &CreateNetworkOptions,
         file_bind: &CreateFileBind,
         env_file: &CreateEnvFile,
     ) -> CreateContainer {
@@ -276,6 +280,7 @@ pub(crate) mod tests {
             volume_ids: Some(VecReqUuid(vec![volume.id])),
             device_mapping_ids: Some(VecReqUuid(vec![device_mapping.id])),
             device_request_ids: Some(VecReqUuid(vec![device_request.id])),
+            //            network_options_ids: Some(VecReqUuid(vec![network_options.id])),
             file_bind_ids: Some(VecReqUuid(vec![file_bind.id])),
             env_file_ids: Some(VecReqUuid(vec![env_file.id])),
             hostname: Some("database".to_string()),
@@ -389,6 +394,11 @@ pub(crate) mod tests {
             .iter()
             .flat_map(|i| i.iter().map(|id| id.to_string()))
             .collect();
+        // let network_options_ids: Vec<String> = container
+        //     .network_options_ids
+        //     .iter()
+        //     .flat_map(|i| i.iter().map(|id| id.to_string()))
+        //     .collect();
         let file_bind_ids = container
             .file_bind_ids
             .iter()
@@ -652,6 +662,7 @@ pub(crate) mod tests {
         let volume = &create_volume_req(deployment_id.0);
         let device_mapping = create_device_mapping_req(deployment_id.0);
         let device_request = create_device_request(deployment_id.0);
+
         let file_bind = create_file_bind_req(deployment_id.0);
         let env_file = create_env_file_req(deployment_id.0);
 
@@ -662,6 +673,7 @@ pub(crate) mod tests {
             &network,
             &device_mapping,
             &device_request,
+            // &network_options,
             &file_bind,
             &env_file,
         );

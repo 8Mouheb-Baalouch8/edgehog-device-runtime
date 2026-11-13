@@ -44,6 +44,8 @@ use edgehog_store::models::containers::container::{
     ContainerBlkioWeightDevice, ContainerPortBindData, ContainerRestartPolicy, ContainerUlimit,
 };
 use edgehog_store::models::containers::device_mapping::DeviceMapping as StoreDeviceMapping;
+use edgehog_store::models::containers::network_options::NetworkOptions as StoreNetworkOptions;
+use edgehog_store::models::containers::network_options::deserialize_string_vec;
 use eyre::Context;
 use futures::StreamExt;
 use tracing::{debug, info, instrument, trace, warn};
@@ -489,6 +491,24 @@ impl Container {
             });
     }
 
+    pub(crate) fn add_network_options(&mut self, network_options_list: Vec<StoreNetworkOptions>) {
+        if network_options_list.is_empty() {
+            return;
+        }
+        let endpoint_config = self
+            .req
+            .networking_config
+            .get_or_insert_default()
+            .endpoints_config
+            .get_or_insert_default();
+        for net_opt in network_options_list {
+            endpoint_config.insert(
+                net_opt.network_id.to_string(),
+                EndpointSettings::from(dbg!(net_opt)),
+            );
+        }
+    }
+
     pub(crate) fn add_cmd(&mut self, cmds: Vec<String>) {
         if cmds.is_empty() {
             return;
@@ -812,9 +832,25 @@ impl Container {
     #[instrument(skip_all)]
     pub async fn create(&mut self, client: &Client) -> Result<(), ContainerError> {
         debug!("creating the {}", self);
-
+        info!("creating the {}", self); //delete me
         let options = CreateContainerOptions::from(&*self);
         let config = self.req.clone();
+        // info!(
+        //     "container side {}",
+        //     &(*config
+        //         .clone()
+        //         .networking_config
+        //         .unwrap()
+        //         .endpoints_config
+        //         .unwrap()
+        //         .get("78549b2b-3888-4976-8bfe-236afab0f91e")
+        //         .unwrap()
+        //         .ipam_config
+        //         .clone()
+        //         .unwrap()
+        //         .ipv4_address
+        //         .unwrap())
+        // );
         let res = client
             .create_container(Some(options), *config)
             .await

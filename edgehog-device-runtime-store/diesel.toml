@@ -82,6 +82,7 @@ only_tables = [
   "device_requests_options",
   "images",
   "network_driver_opts",
+  "network_options",
   "networks",
   "volume_driver_opts",
   "volumes",

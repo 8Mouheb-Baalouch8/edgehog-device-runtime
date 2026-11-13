@@ -32,6 +32,7 @@ pub(crate) mod env_file;
 pub(crate) mod file_bind;
 pub(crate) mod image;
 pub(crate) mod network;
+pub(crate) mod network_options;
 pub(crate) mod volume;
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -93,6 +94,8 @@ mod tests {
 
     use crate::requests::container::tests::create_container_req;
     use crate::requests::device_mapping::tests::create_device_mapping_req;
+    use crate::requests::network_options::tests::create_network_options_req;
+
     use crate::requests::device_request::tests::create_device_request;
     use crate::requests::env_file::tests::create_env_file_req;
     use crate::requests::file_bind::tests::create_file_bind_req;
@@ -142,8 +145,14 @@ mod tests {
             &network,
             &device_mapping,
             &device_request,
+            //&network_options,
             &file_bind,
             &env_file,
+        );
+        let network_options = create_network_options_req(
+            deployment_id.0,
+            Uuid::from(container.id),
+            Uuid::from(network.id),
         );
 
         let deployment = CreateDeployment {

@@ -16,6 +16,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use bollard::plugin::Ipam;
 use edgehog_store::models::containers::network::NetworkStatus;
 
 use crate::{
@@ -73,24 +74,25 @@ where
             return Ok(None);
         };
 
-        let created = resource
+        if let Some(net_inspect) = resource
             .network
             .inspect(ctx.client)
             .await
             .map_err(ResourceError::docker)?
-            .is_some();
+        {
+            AvailableNetwork::with_inspect(&ctx.id, net_inspect)
+                .send(ctx.device, true)
+                .await?;
 
-        AvailableNetwork::new(&ctx.id)
-            .send(ctx.device, created)
-            .await?;
-
-        if created {
             ctx.store
                 .update_network_local_id(ctx.id, resource.network.id.id.clone())
                 .await?;
 
             Ok(Some((State::Created, resource)))
         } else {
+            AvailableNetwork::new(&ctx.id)
+                .send(ctx.device, false)
+                .await?;
             Ok(Some((State::Missing, resource)))
         }
     }
